@@ -39,36 +39,21 @@
     return I18N[key] || fallback;
   }
 
-  // ── Cookie helpers ────────────────────────────────────────────────────────
-  function getCookie(name) {
-    var m = document.cookie.match('(^|;)\\s*' + name + '\\s*=\\s*([^;]+)');
-    return m ? decodeURIComponent(m.pop()) : '';
-  }
-  function setCookie(name, value, days) {
-    var d = new Date();
-    d.setTime(d.getTime() + days * 864e5);
-    document.cookie = name + '=' + encodeURIComponent(value) + ';expires=' + d.toUTCString() + ';path=/;SameSite=Lax';
-  }
+  // The help URL used to be cached in an `ellc_help_url` cookie so PHP could skip
+  // resending it. That made the server read $_COOKIE while building the page, which
+  // varies cached HTML per visitor — the link went missing or stale behind a full
+  // page cache. It is now sent every time, and the cookie is gone.
 
-  // Resolve help URL with a version stamp so admin URL changes take effect
-  // immediately. Cookie value is "ver|url"; a version mismatch re-seeds it.
-  function resolveHelpUrl() {
-    var ver   = ElLiveCopyData.help_ver || '';
-    var raw   = getCookie('ellc_help_url');
-    var parts = raw ? raw.split('|') : [];
-    var cookieVer = parts.length > 1 ? parts[0] : '';
-    var cookieUrl = parts.length > 1 ? parts.slice(1).join('|') : '';
-
-    // Valid cached copy only when versions match.
-    if (cookieUrl && ver && cookieVer === ver) {
-      return cookieUrl;
-    }
-    // Re-seed from the freshly localized value.
-    if (ElLiveCopyData.help_url) {
-      setCookie('ellc_help_url', ver + '|' + ElLiveCopyData.help_url, 30);
-      return ElLiveCopyData.help_url;
-    }
-    return '';
+  // Escape a value for use inside a double-quoted HTML attribute. The help URL is
+  // admin-supplied and the tooltips are translator-supplied; a stray quote in
+  // either would otherwise break out of the attribute.
+  function escAttr(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
   }
 
   var El_Live_Copy = {
@@ -92,9 +77,9 @@
       var showDownload = ElLiveCopyData.show_download !== false;
       var help         = this._helpUrl;
 
-      var tCopy = t('live_copy', 'Live Copy');
-      var tDl   = t('download', 'Download JSON');
-      var tHow  = t('how', 'How it works');
+      var tCopy = escAttr(t('live_copy', 'Live Copy'));
+      var tDl   = escAttr(t('download', 'Download JSON'));
+      var tHow  = escAttr(t('how', 'How it works'));
 
       var html = '<div class="ellc-magic-copy-wrapper" role="group" aria-label="Live Copy actions">';
       if (showCopy) {
@@ -103,7 +88,7 @@
       if (showDownload) {
         html += '<a href="#" role="button" class="ellc-btn ellc-download-btn" data-tip="' + tDl + '" aria-label="' + tDl + '">' + ICONS.download + '</a>';
       }
-      var infoAttrs = help ? ' href="' + help + '" target="_blank" rel="noopener noreferrer"' : ' href="#"';
+      var infoAttrs = help ? ' href="' + escAttr(help) + '" target="_blank" rel="noopener noreferrer"' : ' href="#"';
       html += '<a class="ellc-btn ellc-info-btn" data-tip="' + tHow + '"' + infoAttrs + ' aria-label="' + tHow + '">' + ICONS.info + '</a>';
       html += '</div>';
       return html;
@@ -186,6 +171,45 @@
       }, 1700);
     },
 
+    // Write text to the clipboard. Prefers the async Clipboard API and falls back
+    // to the legacy execCommand path (exactly what shipped before) when it is
+    // unavailable or rejects — e.g. on plain http, where isSecureContext is false.
+    // cb(ok) reports what actually happened; the old code swallowed the failure
+    // and flashed "Copied!" regardless.
+    writeClipboard: function (text, cb) {
+      var legacy = function () {
+        var ok = false;
+        var textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.top = '0';
+        textarea.style.left = '0';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        try {
+          textarea.setSelectionRange(0, textarea.value.length);
+          ok = document.execCommand('copy');
+        } catch (err) {
+          ok = false;
+        }
+        document.body.removeChild(textarea);
+        cb(!!ok);
+      };
+
+      if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+          navigator.clipboard.writeText(text).then(function () { cb(true); }, legacy);
+          return;
+        } catch (err) {
+          // Fall through to the legacy path below.
+        }
+      }
+
+      legacy();
+    },
+
     // Fetch a fresh nonce from REST (handles cached-page staleness), then cb(ok).
     refreshNonce: function (cb) {
       if (!ElLiveCopyData.rest_nonce_url) { cb(false); return; }
@@ -237,6 +261,11 @@
         El_Live_Copy.flashTip($btn, t('failed', 'Failed'), false);
       }).fail(function (jqXHR) {
         $btn.removeClass('ellc-loading');
+        // 429 = per-IP throttle. Retrying with a new nonce would not help.
+        if (jqXHR && jqXHR.status === 429) {
+          El_Live_Copy.flashTip($btn, t('busy', 'Too many requests'), false);
+          return;
+        }
         // 403 = nonce rejected (commonly a cached page) → refresh + retry once.
         if (jqXHR && jqXHR.status === 403) {
           $btn.addClass('ellc-loading');
@@ -255,15 +284,14 @@
         if ($btn.hasClass('ellc-loading')) { return; }
 
         El_Live_Copy.fetchData(widget_id, 'copy', $btn, function (widget) {
-          var textarea = document.createElement('textarea');
-          textarea.value = JSON.stringify(widget);
-          textarea.style.position = 'fixed';
-          textarea.style.opacity = '0';
-          document.body.appendChild(textarea);
-          textarea.select();
-          try { document.execCommand('copy'); } catch (err) {}
-          document.body.removeChild(textarea);
-          El_Live_Copy.flashTip($btn, t('copied', 'Copied!'), true);
+          // Payload shape is unchanged — same JSON Elementor already accepts.
+          El_Live_Copy.writeClipboard(JSON.stringify(widget), function (ok) {
+            if (ok) {
+              El_Live_Copy.flashTip($btn, t('copied', 'Copied!'), true);
+            } else {
+              El_Live_Copy.flashTip($btn, t('failed', 'Failed'), false);
+            }
+          });
         });
       });
     },
@@ -312,19 +340,27 @@
       var self = this;
       var timer = null;
 
+      // Only markup that can actually hold a copy target counts as relevant.
+      // Treating every added element as relevant meant sliders, lazy-loaders and
+      // animation libraries — which mutate the DOM constantly — kept re-scanning
+      // every section on the page every 250ms, for as long as the page was open.
+      var WATCH = '.e-con, .elementor-section, [data-elementor-type]';
+
       var observer = new MutationObserver(function (mutations) {
-        // Ignore mutations that are only our own panel insertions.
         var relevant = false;
-        for (var i = 0; i < mutations.length; i++) {
+        for (var i = 0; i < mutations.length && !relevant; i++) {
           var added = mutations[i].addedNodes;
           for (var j = 0; j < added.length; j++) {
             var node = added[j];
-            if (node.nodeType === 1 && !$(node).hasClass('ellc-magic-copy-wrapper')) {
+            if (node.nodeType !== 1) { continue; }
+            // Ignore our own panel insertions.
+            if (node.classList && node.classList.contains('ellc-magic-copy-wrapper')) { continue; }
+            if ((node.matches && node.matches(WATCH)) ||
+                (node.querySelector && node.querySelector(WATCH))) {
               relevant = true;
               break;
             }
           }
-          if (relevant) { break; }
         }
         if (!relevant) { return; }
 
@@ -336,7 +372,7 @@
     },
 
     init: function () {
-      this._helpUrl = resolveHelpUrl();
+      this._helpUrl = ElLiveCopyData.help_url || '';
       this.globalSelector();
       this.attach();
       this.bindHover();

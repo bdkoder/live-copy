@@ -14,6 +14,18 @@ class Live_Copy_DB {
 	const RETENTION_DAYS    = 180;
 	const CRON_HOOK         = 'live_copy_prune_history';
 
+	/** Follow-up hook: prune reschedules itself here while a large backlog drains. */
+	const CRON_CONTINUE_HOOK = 'live_copy_prune_history_continue';
+
+	/** Max rows deleted per prune pass, so one cron run never locks the table. */
+	const PRUNE_BATCH = 5000;
+
+	/** Max rows accepted in a single /import request. The client chunks larger files. */
+	const IMPORT_MAX_ROWS = 2000;
+
+	/** Rows per multi-value INSERT statement while importing. */
+	const IMPORT_INSERT_CHUNK = 250;
+
 	public static function get_table_name() {
 		global $wpdb;
 		return $wpdb->prefix . 'live_copy_history';
@@ -153,14 +165,29 @@ class Live_Copy_DB {
 
 		// Daily activity is ALWAYS the last 30 days (independent of $days) and
 		// zero-filled, so the chart has a fixed, gap-free x-axis and never scrolls.
-		$daily_since = gmdate( 'Y-m-d 00:00:00', strtotime( '-29 days' ) );
-		$daily_raw   = $wpdb->get_results(
+		//
+		// Days are bucketed in SITE time, not UTC. created_at is stored UTC, so
+		// grouping on it raw put everything before the UTC/local offset onto the
+		// previous day's bar (6 hours' worth on a UTC+6 site). The offset is added
+		// in SQL rather than via CONVERT_TZ, which needs MySQL timezone tables that
+		// most shared hosts never load. A DST change inside the window can shift one
+		// boundary by an hour — acceptable for a 30-day overview.
+		$site_tz     = wp_timezone();
+		$offset      = $site_tz->getOffset( new \DateTimeImmutable( 'now', new \DateTimeZone( 'UTC' ) ) );
+		$local_today = ( new \DateTimeImmutable( 'now', $site_tz ) )->setTime( 0, 0 );
+		$daily_since = $local_today->modify( '-29 days' )
+			->setTimezone( new \DateTimeZone( 'UTC' ) )
+			->format( 'Y-m-d H:i:s' );
+
+		$daily_raw = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT DATE(created_at) as date, action_type, COUNT(*) as total
+				"SELECT DATE(created_at + INTERVAL %d SECOND) as date, action_type, COUNT(*) as total
 				 FROM `{$table}`
 				 WHERE created_at >= %s
-				 GROUP BY DATE(created_at), action_type",
-				$daily_since
+				 GROUP BY DATE(created_at + INTERVAL %d SECOND), action_type",
+				$offset,
+				$daily_since,
+				$offset
 			),
 			ARRAY_A
 		);
@@ -172,7 +199,8 @@ class Live_Copy_DB {
 
 		$daily = [];
 		for ( $i = 29; $i >= 0; $i-- ) {
-			$d       = gmdate( 'Y-m-d', strtotime( "-{$i} days" ) );
+			// Same site-time calendar the SQL bucketed on, so labels line up.
+			$d       = $local_today->modify( "-{$i} days" )->format( 'Y-m-d' );
 			$daily[] = [
 				'date'     => $d,
 				'copy'     => isset( $daily_map[ $d ]['copy'] ) ? $daily_map[ $d ]['copy'] : 0,
@@ -221,17 +249,37 @@ class Live_Copy_DB {
 	/**
 	 * Delete history rows older than the retention window. Wired to a daily cron.
 	 *
+	 * Deletes in batches: an unbounded DELETE on a site with a large backlog (first
+	 * run after an upgrade, or a busy site) can lock the table for a long time. When
+	 * a batch comes back full there is more to remove, so a one-off follow-up event
+	 * is scheduled to continue shortly instead.
+	 *
 	 * @param int $days Retention window in days.
-	 * @return int Rows deleted.
+	 * @return int Rows deleted in this pass.
 	 */
 	public static function prune( $days = self::RETENTION_DAYS ) {
 		global $wpdb;
 		$table  = self::get_table_name();
 		$cutoff = gmdate( 'Y-m-d H:i:s', strtotime( '-' . absint( $days ) . ' days' ) );
 
-		return (int) $wpdb->query(
-			$wpdb->prepare( "DELETE FROM `{$table}` WHERE created_at < %s", $cutoff )
+		/**
+		 * Rows removed per prune pass.
+		 *
+		 * @param int $batch Default 5000.
+		 */
+		$batch = max( 1, (int) apply_filters( 'live_copy_prune_batch', self::PRUNE_BATCH ) );
+
+		$deleted = (int) $wpdb->query(
+			$wpdb->prepare( "DELETE FROM `{$table}` WHERE created_at < %s LIMIT %d", $cutoff, $batch )
 		);
+
+		// A full batch means rows are probably still left — come back for them.
+		// A dedicated hook is used so this never collides with the daily event.
+		if ( $deleted >= $batch && ! wp_next_scheduled( self::CRON_CONTINUE_HOOK ) ) {
+			wp_schedule_single_event( time() + MINUTE_IN_SECONDS, self::CRON_CONTINUE_HOOK );
+		}
+
+		return $deleted;
 	}
 
 	/** Delete all history rows (Reports → Clear data). Returns rows removed. */
@@ -261,6 +309,203 @@ class Live_Copy_DB {
 				$limit
 			),
 			ARRAY_A
+		);
+	}
+
+	/** Total rows currently stored. Lets the UI warn when an export is truncated. */
+	public static function count_rows() {
+		global $wpdb;
+		$table = self::get_table_name();
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery
+		return (int) $wpdb->get_var( "SELECT COUNT(*) FROM `{$table}`" );
+	}
+
+	/**
+	 * Merge exported history rows back into the table.
+	 *
+	 * Built for the local↔live workflow: a full DB push overwrites the live history,
+	 * so the live rows are exported first and re-imported afterwards. The import is
+	 * additive and idempotent — running the same file twice inserts nothing the
+	 * second time. The CSV `id` column is ignored; AUTO_INCREMENT assigns fresh ids
+	 * so imported rows can never collide with rows already in the table.
+	 *
+	 * @param array $rows Raw associative rows (typically parsed from the export CSV).
+	 * @return array {inserted, duplicate, expired, invalid}
+	 */
+	public static function import_rows( array $rows ) {
+		global $wpdb;
+		$table  = self::get_table_name();
+		$report = [
+			'inserted'  => 0,
+			'duplicate' => 0,
+			'expired'   => 0,
+			'invalid'   => 0,
+		];
+
+		// Anything past the retention window would be deleted by the next prune run,
+		// so reject it up front rather than importing rows with a few hours to live.
+		$cutoff = gmdate( 'Y-m-d H:i:s', strtotime( '-' . self::RETENTION_DAYS . ' days' ) );
+
+		$clean = [];
+		foreach ( $rows as $row ) {
+			if ( ! is_array( $row ) ) {
+				++$report['invalid'];
+				continue;
+			}
+
+			$parsed = self::sanitize_import_row( $row );
+
+			if ( null === $parsed ) {
+				++$report['invalid'];
+				continue;
+			}
+
+			// String compare is safe: both sides are fixed-width 'Y-m-d H:i:s' UTC.
+			if ( $parsed['created_at'] < $cutoff ) {
+				++$report['expired'];
+				continue;
+			}
+
+			$clean[] = $parsed;
+		}
+
+		if ( ! $clean ) {
+			return $report;
+		}
+
+		// Rows carry no natural unique key, so dedupe on the full value signature.
+		// Only the date range being imported is loaded, keeping this bounded even
+		// when the table already holds months of history.
+		$stamps = wp_list_pluck( $clean, 'created_at' );
+		$seen   = [];
+
+		$existing = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT page_id, section_id, action_type, user_id, ip_address, created_at
+				 FROM `{$table}` WHERE created_at BETWEEN %s AND %s",
+				min( $stamps ),
+				max( $stamps )
+			),
+			ARRAY_A
+		);
+
+		foreach ( $existing as $row ) {
+			$seen[ self::row_signature( $row ) ] = true;
+		}
+
+		$to_insert = [];
+		foreach ( $clean as $row ) {
+			$sig = self::row_signature( $row );
+
+			// Also catches duplicate lines inside the file itself.
+			if ( isset( $seen[ $sig ] ) ) {
+				++$report['duplicate'];
+				continue;
+			}
+
+			$seen[ $sig ] = true;
+			$to_insert[]  = $row;
+		}
+
+		foreach ( array_chunk( $to_insert, self::IMPORT_INSERT_CHUNK ) as $chunk ) {
+			$placeholders = [];
+			$values       = [];
+
+			foreach ( $chunk as $row ) {
+				// NULL is a literal, not user input — %d would coerce it to 0 and
+				// break parity with log(), which stores NULL for logged-out visitors.
+				$user = null === $row['user_id'] ? 'NULL' : '%d';
+
+				$placeholders[] = "(%d, %s, %s, %s, {$user}, %s, %s)";
+
+				$values[] = $row['page_id'];
+				$values[] = $row['page_slug'];
+				$values[] = $row['section_id'];
+				$values[] = $row['action_type'];
+
+				if ( null !== $row['user_id'] ) {
+					$values[] = $row['user_id'];
+				}
+
+				$values[] = $row['ip_address'];
+				$values[] = $row['created_at'];
+			}
+
+			$sql = "INSERT INTO `{$table}`
+				(page_id, page_slug, section_id, action_type, user_id, ip_address, created_at)
+				VALUES " . implode( ', ', $placeholders );
+
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery
+			$done = $wpdb->query( $wpdb->prepare( $sql, $values ) );
+
+			if ( false !== $done ) {
+				$report['inserted'] += (int) $done;
+			}
+		}
+
+		return $report;
+	}
+
+	/**
+	 * Validate + normalise one incoming import row.
+	 *
+	 * @param array $row Raw row.
+	 * @return array|null Normalised row, or null when unusable.
+	 */
+	private static function sanitize_import_row( array $row ) {
+		$created = isset( $row['created_at'] ) ? trim( (string) $row['created_at'] ) : '';
+
+		// Accept 'Y-m-d H:i:s' and the ISO 'T' variant; reject anything else rather
+		// than letting strtotime() guess (and silently shift the timezone).
+		if ( ! preg_match( '/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/', $created, $m ) ) {
+			return null;
+		}
+
+		if ( ! checkdate( (int) $m[2], (int) $m[3], (int) $m[1] ) ) {
+			return null;
+		}
+
+		if ( (int) $m[4] > 23 || (int) $m[5] > 59 || (int) $m[6] > 59 ) {
+			return null;
+		}
+
+		$action = isset( $row['action_type'] ) ? strtolower( trim( (string) $row['action_type'] ) ) : '';
+
+		if ( ! in_array( $action, [ 'copy', 'download' ], true ) ) {
+			return null;
+		}
+
+		$user_id = isset( $row['user_id'] ) ? trim( (string) $row['user_id'] ) : '';
+
+		return [
+			'page_id'     => isset( $row['page_id'] ) ? absint( $row['page_id'] ) : 0,
+			'page_slug'   => substr( sanitize_text_field( (string) ( $row['page_slug'] ?? '' ) ), 0, 200 ),
+			'section_id'  => substr( sanitize_text_field( (string) ( $row['section_id'] ?? '' ) ), 0, 100 ),
+			'action_type' => $action,
+			'user_id'     => ( '' === $user_id || '0' === $user_id ) ? null : absint( $user_id ),
+			'ip_address'  => substr( sanitize_text_field( (string) ( $row['ip_address'] ?? '' ) ), 0, 45 ),
+			'created_at'  => sprintf( '%s-%s-%s %s:%s:%s', $m[1], $m[2], $m[3], $m[4], $m[5], $m[6] ),
+		];
+	}
+
+	/**
+	 * Value fingerprint used to detect an already-imported row.
+	 * NULL and 0 user ids collapse to the same key, as do NULL and '' IPs.
+	 *
+	 * @param array $row Row from the DB or from sanitize_import_row().
+	 * @return string
+	 */
+	private static function row_signature( array $row ) {
+		return implode(
+			'|',
+			[
+				(int) ( $row['page_id'] ?? 0 ),
+				(string) ( $row['section_id'] ?? '' ),
+				(string) ( $row['action_type'] ?? '' ),
+				(int) ( $row['user_id'] ?? 0 ),
+				(string) ( $row['ip_address'] ?? '' ),
+				substr( (string) ( $row['created_at'] ?? '' ), 0, 19 ),
+			]
 		);
 	}
 

@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       Live Copy & Download for Elementor – Cross-Domain Design Transfer
  * Description:       Copy or download any Elementor section as JSON and paste it on another site. Frontend buttons, role-based access, and copy analytics dashboard.
- * Version:           1.1.0
+ * Version:           1.1.2
  * Requires at least: 5.0
  * Requires PHP:      7.4
  * Author:            Shahidul Islam
@@ -16,7 +16,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'LIVE_COPY_VER',        '1.1.0' );
+define( 'LIVE_COPY_VER',        '1.1.2' );
 define( 'LIVE_COPY__FILE__',    __FILE__ );
 define( 'LIVE_COPY_PATH',       plugin_dir_path( __FILE__ ) );
 define( 'LIVE_COPY_URL',        plugins_url( '/', __FILE__ ) );
@@ -39,10 +39,13 @@ register_activation_hook( __FILE__, function () {
 // Clear the cron on deactivation (table is kept; data preserved).
 register_deactivation_hook( __FILE__, function () {
 	wp_clear_scheduled_hook( \ElementorLiveCopy\Live_Copy_DB::CRON_HOOK );
+	wp_clear_scheduled_hook( \ElementorLiveCopy\Live_Copy_DB::CRON_CONTINUE_HOOK );
 } );
 
-// Daily history pruning.
+// Daily history pruning, plus the follow-up hook prune() schedules for itself
+// while a large backlog drains in batches.
 add_action( \ElementorLiveCopy\Live_Copy_DB::CRON_HOOK, [ \ElementorLiveCopy\Live_Copy_DB::class, 'prune' ] );
+add_action( \ElementorLiveCopy\Live_Copy_DB::CRON_CONTINUE_HOOK, [ \ElementorLiveCopy\Live_Copy_DB::class, 'prune' ] );
 
 // Upgrade check on every load (cheap option-compare).
 add_action( 'plugins_loaded', [ \ElementorLiveCopy\Live_Copy_DB::class, 'maybe_upgrade' ] );

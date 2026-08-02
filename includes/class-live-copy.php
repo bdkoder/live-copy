@@ -101,14 +101,10 @@ class Live_Copy {
 			return;
 		}
 
-		$settings = Live_Copy_Settings::get_all();
-
-		// Mobile check — skip loading entirely when disable_on_mobile is on.
-		// wp_is_mobile() checks User-Agent; JS also guards as a fallback.
-		if ( $settings['disable_on_mobile'] && wp_is_mobile() ) {
-			return;
-		}
-
+		// NOTE: no wp_is_mobile() gate here on purpose. It varies the HTML by
+		// User-Agent, which poisons full-page caches — the first visitor's device
+		// would decide whether everyone gets buttons. The JS mobile guard runs on
+		// the client, after the cache, so it stays correct either way.
 		$obj = new self();
 		add_action( 'wp_enqueue_scripts', [ $obj, 'enqueue_styles' ], 998 );
 		add_action( 'wp_enqueue_scripts', [ $obj, 'enqueue_scripts' ], 998 );
@@ -122,17 +118,12 @@ class Live_Copy {
 	public function enqueue_scripts() {
 		$settings = Live_Copy_Settings::get_all();
 
-		// Help URL is cached client-side in the `ellc_help_url` cookie ("ver|url").
-		// `help_ver` is a short hash of the URL, so changing it in settings bumps the
-		// version and the client re-seeds immediately. We only resend the URL when the
-		// client's cached version is missing or stale — repeat visits skip the value.
-		$help_setting = $settings['help_url'];
-		$help_ver     = $help_setting ? substr( md5( $help_setting ), 0, 8 ) : '';
-
-		$cookie_raw = isset( $_COOKIE['ellc_help_url'] ) ? sanitize_text_field( wp_unslash( $_COOKIE['ellc_help_url'] ) ) : '';
-		$cookie_ver = ( $cookie_raw && false !== strpos( $cookie_raw, '|' ) ) ? explode( '|', $cookie_raw, 2 )[0] : '';
-
-		$help_url = ( '' !== $help_ver && $cookie_ver === $help_ver ) ? '' : $help_setting;
+		// The help URL is sent verbatim on every request. It used to be withheld
+		// when an `ellc_help_url` cookie said the client already had it, but reading
+		// $_COOKIE here varies the HTML per visitor — on a full-page-cached site the
+		// first visitor's cookie state got baked in for everyone, so the link could
+		// go missing or stale. Dropping the cookie also removes a CDN cache-buster.
+		$help_url = $settings['help_url'];
 
 		wp_register_script( 'live-copy-script', LIVE_COPY_ASSETS_URL . 'js/script.js', [ 'jquery' ], LIVE_COPY_VER, true );
 		wp_enqueue_script( 'live-copy-script' );
@@ -151,7 +142,6 @@ class Live_Copy {
 				'disable_mobile' => (bool) $settings['disable_on_mobile'],
 				'specific_mode'  => (bool) $settings['specific_section_mode'],
 				'help_url'       => $help_url,
-				'help_ver'       => $help_ver,
 				'i18n'           => [
 					'live_copy'  => __( 'Live Copy', 'live-copy' ),
 					'download'   => __( 'Download JSON', 'live-copy' ),
@@ -159,6 +149,7 @@ class Live_Copy {
 					'copied'     => __( 'Copied!', 'live-copy' ),
 					'downloaded' => __( 'Downloaded!', 'live-copy' ),
 					'failed'     => __( 'Failed', 'live-copy' ),
+					'busy'       => __( 'Too many requests', 'live-copy' ),
 				],
 			]
 		);
@@ -176,6 +167,19 @@ class Live_Copy {
 	 * the nonce is CSRF + anti-abuse, not the sole access gate.
 	 */
 	public function handle_get_data() {
+		// Throttle before anything else, so a flood of bad-nonce requests is capped
+		// too. Unauthenticated hits each write a history row, so an unbounded
+		// endpoint means anyone can inflate the analytics table at will.
+		if ( $this->is_rate_limited() ) {
+			wp_send_json_error(
+				[
+					'code'    => 'rate_limited',
+					'message' => __( 'Too many requests. Please wait a moment and try again.', 'live-copy' ),
+				],
+				429
+			);
+		}
+
 		$nonce = isset( $_REQUEST['_wp_nonce'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['_wp_nonce'] ) ) : '';
 
 		if ( ! wp_verify_nonce( $nonce, 'el-live-copy-nonce' ) ) {
@@ -203,8 +207,18 @@ class Live_Copy {
 			wp_send_json_error( [ 'message' => __( 'Invalid Post or Page ID.', 'live-copy' ) ] );
 		}
 
-		// Private posts require the user to be logged in.
-		if ( 'private' === $post->post_status && ! is_user_logged_in() ) {
+		// Password-protected pages: post_status is still 'publish', so a status check
+		// alone would hand out the full JSON — text, images and all — to anyone,
+		// bypassing the password form entirely. post_password_required() honours the
+		// wp-postpass_ cookie, so a visitor who did enter the password still passes.
+		if ( post_password_required( $post ) ) {
+			wp_send_json_error( [ 'message' => __( 'Access denied.', 'live-copy' ) ], 403 );
+		}
+
+		// Private posts need the actual read capability. Merely being logged in is
+		// not enough — on any site with open registration or WooCommerce accounts,
+		// that would let a subscriber read every private page.
+		if ( 'private' === $post->post_status && ! current_user_can( 'read_post', $post_id ) ) {
 			wp_send_json_error( [ 'message' => __( 'Access denied.', 'live-copy' ) ], 403 );
 		}
 
@@ -219,6 +233,66 @@ class Live_Copy {
 
 		wp_send_json_success( [ 'widget' => $result ] );
 		wp_die();
+	}
+
+	/**
+	 * Per-IP throttle for the public copy/download endpoint.
+	 *
+	 * The endpoint is `nopriv` and every successful hit inserts a history row, so
+	 * without a cap anyone can bloat the analytics table (and scrape the whole site
+	 * design) in a loop. The nonce does not help here: for logged-out visitors
+	 * `wp_create_nonce()` returns the same value for every visitor for ~12 hours,
+	 * and `/nonce` hands it out publicly — it is CSRF protection, not access control.
+	 *
+	 * Counts live in a transient, so they use the object cache (Redis/Memcached)
+	 * when one is present and fall back to the options table otherwise.
+	 *
+	 * Caveat: the bucket is keyed on REMOTE_ADDR. Behind a reverse proxy that does
+	 * not restore the visitor IP, all traffic shares one bucket — raise or disable
+	 * the limit with the filters below if that applies.
+	 *
+	 * @return bool True when the caller has exceeded the window and must be refused.
+	 */
+	private function is_rate_limited() {
+		/**
+		 * Max copy/download requests allowed per IP per window. 0 disables throttling.
+		 *
+		 * @param int $max Default 60.
+		 */
+		$max = (int) apply_filters( 'live_copy_rate_limit', 60 );
+
+		if ( $max <= 0 ) {
+			return false;
+		}
+
+		// Editors are working, not scraping — never throttle them.
+		if ( current_user_can( 'edit_posts' ) ) {
+			return false;
+		}
+
+		/**
+		 * Throttle window in seconds.
+		 *
+		 * @param int $window Default 600 (10 minutes).
+		 */
+		$window = max( 60, (int) apply_filters( 'live_copy_rate_window', 600 ) );
+
+		$ip = isset( $_SERVER['REMOTE_ADDR'] )
+			? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) )
+			: '';
+
+		$key  = 'ellc_rl_' . md5( $ip . '|' . wp_salt() );
+		$hits = (int) get_transient( $key );
+
+		if ( $hits >= $max ) {
+			// Return before re-setting, so the window expires relative to the last
+			// counted hit instead of being extended forever by a running flood.
+			return true;
+		}
+
+		set_transient( $key, $hits + 1, $window );
+
+		return false;
 	}
 
 	/**

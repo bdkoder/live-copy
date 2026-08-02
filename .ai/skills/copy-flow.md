@@ -63,18 +63,22 @@ $.ajax({
 Registered for auth + nopriv on both `ellc_get_data` and legacy `ellc_copy_data`.
 
 Validation order:
-1. **Verify nonce** (`wp_verify_nonce($_REQUEST['_wp_nonce'], 'el-live-copy-nonce')`) — fail → `wp_send_json_error(['code'=>'invalid_nonce'], 403)`
-2. `post_id` via `absint`, `widget_id` + `action_type` via `sanitize_text_field`
-3. `action_type` allowlisted to `['copy','download']` (default `copy`)
-4. Bail if `post_id` or `widget_id` empty
-5. `get_post()` must exist and status in `['publish','private']`
-6. `private` posts require `is_user_logged_in()` (else 403)
-7. Fetch data → on success, `Live_Copy_DB::log(...)` → `wp_send_json_success`
+1. **Rate limit** (`is_rate_limited()`) — 60/IP per 10 min → `wp_send_json_error(['code'=>'rate_limited'], 429)`. First, so a flood of bad-nonce requests is capped too. Throttled hits are never logged.
+2. **Verify nonce** (`wp_verify_nonce($_REQUEST['_wp_nonce'], 'el-live-copy-nonce')`) — fail → `wp_send_json_error(['code'=>'invalid_nonce'], 403)`
+3. `post_id` via `absint`, `widget_id` + `action_type` via `sanitize_text_field`
+4. `action_type` allowlisted to `['copy','download']` (default `copy`)
+5. Bail if `post_id` or `widget_id` empty
+6. `get_post()` must exist and status in `['publish','private']`
+7. **`post_password_required($post)`** → 403. Mandatory: a protected page's status is still `publish`, so a status-only check handed out its full JSON past the password form. Honours the `wp-postpass_` cookie, so a visitor who entered the password still passes.
+8. `private` posts require **`current_user_can('read_post', $post_id)`** → 403. `is_user_logged_in()` is not enough — on any site with open registration a subscriber could read every private page.
+9. Fetch data → on success, `Live_Copy_DB::log(...)` → `wp_send_json_success`
 
 **Nonce + cache:** the nonce baked into a full-page-cached HTML can go stale. The
-client recovers automatically (see step 3 below). The endpoint only returns the
-public Elementor JSON of published pages (private require login), so the nonce is
-CSRF + anti-abuse — not the sole access gate.
+client recovers automatically (see step 3 below).
+
+**The nonce is not access control.** For logged-out visitors `wp_create_nonce()`
+returns the same value for every visitor for ~12 hours, and `/nonce` hands it out
+publicly. It is CSRF + retry hygiene; steps 1, 7 and 8 are what actually gate access.
 
 ## 5. Elementor Data Retrieval (`get_live_copy_data_settings`)
 
@@ -104,7 +108,7 @@ Every successful copy/download writes one row: `page_id`, `page_slug` (from `$po
 
 ## 7. Client Output
 
-- **copy** → write `JSON.stringify(widget)` to a temp off-screen `<textarea>` + `execCommand('copy')`
+- **copy** → `writeClipboard(JSON.stringify(widget), cb)`: `navigator.clipboard.writeText()` on a secure context, else a temp off-screen `<textarea>` + `execCommand('copy')`. The callback reports real success, so a blocked write flashes `Failed` instead of a false `Copied!`
 - **download** → `Blob` of pretty-printed JSON → `<a download="live-copy-{id}.json">` → click → `revokeObjectURL`
 
 Buttons are SVG icons (no text). Feedback is a tooltip via `flashTip()`: loading = icon pulse (`.ellc-loading`), success = check icon + green `Copied!`/`Downloaded!` bubble (~1.7s), error = `Failed`. See `frontend-ui.md`.

@@ -1,7 +1,10 @@
-import React, { useState, useEffect, useCallback } from 'react'
-import { getStats, clearStats, exportRows } from '../api'
+import React, { useState, useEffect, useCallback, useRef } from 'react'
+import { getStats, clearStats, exportRows, importRows } from '../api'
 
 const CSV_COLUMNS = ['id', 'page_id', 'page_slug', 'section_id', 'action_type', 'user_id', 'ip_address', 'created_at']
+
+// Rows per /import request. The server rejects batches over 2000.
+const IMPORT_BATCH = 1000
 
 function toCsv(rows) {
   const esc = (v) => {
@@ -11,6 +14,59 @@ function toCsv(rows) {
   const head = CSV_COLUMNS.join(',')
   const body = rows.map(r => CSV_COLUMNS.map(c => esc(r[c])).join(',')).join('\n')
   return head + '\n' + body
+}
+
+// RFC4180-ish parser — handles quoted fields containing commas, quotes and newlines,
+// which page titles and slugs realistically do. Returns an array of string arrays.
+function parseCsv(text) {
+  const rows = []
+  let row = []
+  let field = ''
+  let inQuotes = false
+  let i = 0
+
+  const src = text.replace(/^\uFEFF/, '') // Excel writes a BOM
+
+  while (i < src.length) {
+    const ch = src[i]
+
+    if (inQuotes) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') { field += '"'; i += 2; continue }
+        inQuotes = false; i++; continue
+      }
+      field += ch; i++; continue
+    }
+
+    if (ch === '"')  { inQuotes = true; i++; continue }
+    if (ch === ',')  { row.push(field); field = ''; i++; continue }
+    if (ch === '\r') { i++; continue }
+    if (ch === '\n') { row.push(field); rows.push(row); row = []; field = ''; i++; continue }
+
+    field += ch; i++
+  }
+
+  if (field !== '' || row.length) { row.push(field); rows.push(row) }
+  return rows
+}
+
+// Turn parsed CSV lines into row objects keyed by header name.
+// `id` is deliberately dropped — the server assigns fresh auto-increment ids.
+function csvToRows(text) {
+  const lines = parseCsv(text).filter(r => r.some(c => c.trim() !== ''))
+  if (lines.length < 2) throw new Error('CSV is empty or has no data rows.')
+
+  const header = lines[0].map(h => h.trim().toLowerCase())
+  const missing = ['page_id', 'section_id', 'action_type', 'created_at'].filter(c => !header.includes(c))
+  if (missing.length) throw new Error(`CSV is missing required column(s): ${missing.join(', ')}`)
+
+  return lines.slice(1).map(cells => {
+    const row = {}
+    header.forEach((key, idx) => {
+      if (key !== 'id' && CSV_COLUMNS.includes(key)) row[key] = cells[idx] ?? ''
+    })
+    return row
+  })
 }
 
 // value 0 = all time
@@ -175,7 +231,10 @@ export default function Reports() {
   const [loading, setLoading] = useState(true)
   const [error, setError]   = useState(null)
 
-  const [busy, setBusy] = useState(false)
+  const [busy, setBusy]       = useState(false)
+  const [notice, setNotice]   = useState(null)
+  const [progress, setProgress] = useState(null)
+  const fileInput = useRef(null)
 
   const load = useCallback(async (d) => {
     setLoading(true)
@@ -195,8 +254,9 @@ export default function Reports() {
   const handleExport = async () => {
     setBusy(true)
     setError(null)
+    setNotice(null)
     try {
-      const { rows } = await exportRows()
+      const { rows, total } = await exportRows()
       if (!rows || !rows.length) { setError('No data to export.'); return }
       const blob = new Blob([toCsv(rows)], { type: 'text/csv' })
       const url  = URL.createObjectURL(blob)
@@ -207,9 +267,59 @@ export default function Reports() {
       a.click()
       document.body.removeChild(a)
       URL.revokeObjectURL(url)
+
+      setNotice(
+        total > rows.length
+          ? `Exported the ${rows.length} newest of ${total} rows (50,000 row cap).`
+          : `Exported ${rows.length} rows.`
+      )
     } catch (e) {
       setError(e.message)
     } finally {
+      setBusy(false)
+    }
+  }
+
+  // Merge an exported CSV back in. Additive and idempotent: the server skips rows
+  // it already holds, so re-running the same file changes nothing. Built for the
+  // "local DB pushed over live" case, where live history would otherwise be lost.
+  const handleImport = async (event) => {
+    const file = event.target.files?.[0]
+    event.target.value = '' // let the same file be picked again after a failure
+    if (!file) return
+
+    setBusy(true)
+    setError(null)
+    setNotice(null)
+
+    try {
+      const rows = csvToRows(await file.text())
+
+      // eslint-disable-next-line no-alert
+      if (!window.confirm(`Import ${rows.length} rows from "${file.name}"? Existing rows are kept; duplicates are skipped.`)) {
+        return
+      }
+
+      const totals = { inserted: 0, duplicate: 0, expired: 0, invalid: 0 }
+
+      for (let i = 0; i < rows.length; i += IMPORT_BATCH) {
+        setProgress({ done: i, total: rows.length })
+        const res = await importRows(rows.slice(i, i + IMPORT_BATCH))
+        Object.keys(totals).forEach(k => { totals[k] += Number(res[k] || 0) })
+      }
+
+      const extra = [
+        totals.duplicate ? `${totals.duplicate} already present` : null,
+        totals.expired   ? `${totals.expired} older than the 180-day retention window` : null,
+        totals.invalid   ? `${totals.invalid} unreadable` : null,
+      ].filter(Boolean)
+
+      setNotice(`Imported ${totals.inserted} rows${extra.length ? ` — skipped: ${extra.join(', ')}.` : '.'}`)
+      await load(days)
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setProgress(null)
       setBusy(false)
     }
   }
@@ -219,6 +329,7 @@ export default function Reports() {
     if (!window.confirm('Delete all copy/download history? This cannot be undone.')) return
     setBusy(true)
     setError(null)
+    setNotice(null)
     try {
       await clearStats()
       await load(days)
@@ -251,6 +362,21 @@ export default function Reports() {
 
         <span className="flex-1" />
         <button onClick={handleExport} disabled={busy} className="lc-btn-secondary text-xs">Export CSV</button>
+        <button
+          onClick={() => fileInput.current?.click()}
+          disabled={busy}
+          className="lc-btn-secondary text-xs"
+          title="Merge a previously exported CSV back in — duplicates are skipped."
+        >
+          Import CSV
+        </button>
+        <input
+          ref={fileInput}
+          type="file"
+          accept=".csv,text/csv"
+          onChange={handleImport}
+          className="hidden"
+        />
         {window.liveCopyAdmin.canClear ? (
           <button
             onClick={handleClear}
@@ -271,6 +397,16 @@ export default function Reports() {
 
       {error && (
         <div className="bg-red-50 border border-red-200 text-red-600 text-sm rounded p-3">{error}</div>
+      )}
+
+      {notice && (
+        <div className="bg-green-50 border border-green-200 text-green-700 text-sm rounded p-3">{notice}</div>
+      )}
+
+      {progress && (
+        <div className="bg-wp-blue-light border border-wp-blue text-wp-blue text-sm rounded p-3">
+          Importing… {progress.done} / {progress.total} rows
+        </div>
       )}
 
       {/* Stat cards */}

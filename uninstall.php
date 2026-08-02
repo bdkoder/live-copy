@@ -15,9 +15,10 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 	exit;
 }
 
-// Always clear the scheduled cron — it is not user data and is useless once the
-// plugin is gone.
+// Always clear the scheduled crons — they are not user data and are useless once
+// the plugin is gone. The `_continue` hook is the batched-prune follow-up.
 wp_clear_scheduled_hook( 'live_copy_prune_history' );
+wp_clear_scheduled_hook( 'live_copy_prune_history_continue' );
 
 // Destructive removal is opt-in only.
 if ( ! ( defined( 'LIVE_COPY_ALLOW_CLEAR' ) && LIVE_COPY_ALLOW_CLEAR ) ) {

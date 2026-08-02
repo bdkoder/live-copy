@@ -85,6 +85,23 @@ class Live_Copy_Rest {
 				'methods'             => \WP_REST_Server::READABLE,
 				'callback'            => [ __CLASS__, 'export_rows' ],
 				'permission_callback' => [ __CLASS__, 'admin_only' ],
+				'args'                => [
+					'limit' => [
+						'default'           => 50000,
+						'sanitize_callback' => 'absint',
+					],
+				],
+			]
+		);
+
+		// Import previously exported rows (additive merge, safe to re-run).
+		register_rest_route(
+			self::NS,
+			'/import',
+			[
+				'methods'             => \WP_REST_Server::CREATABLE,
+				'callback'            => [ __CLASS__, 'import_rows' ],
+				'permission_callback' => [ __CLASS__, 'admin_only' ],
 			]
 		);
 	}
@@ -139,8 +156,43 @@ class Live_Copy_Rest {
 		return rest_ensure_response( [ 'deleted' => $deleted ] );
 	}
 
-	public static function export_rows() {
-		return rest_ensure_response( [ 'rows' => Live_Copy_DB::get_all_rows( 5000 ) ] );
+	public static function export_rows( \WP_REST_Request $request ) {
+		$limit = absint( $request->get_param( 'limit' ) );
+		$rows  = Live_Copy_DB::get_all_rows( $limit ? $limit : 50000 );
+
+		// `total` lets the UI say so when the hard 50k cap truncated the export.
+		return rest_ensure_response(
+			[
+				'rows'  => $rows,
+				'total' => Live_Copy_DB::count_rows(),
+			]
+		);
+	}
+
+	/**
+	 * Merge a batch of exported rows back into the history table.
+	 * Additive only — never deletes, and re-running the same file is a no-op.
+	 */
+	public static function import_rows( \WP_REST_Request $request ) {
+		$rows = $request->get_param( 'rows' );
+
+		if ( ! is_array( $rows ) || ! $rows ) {
+			return new \WP_Error( 'invalid_data', __( 'No rows to import.', 'live-copy' ), [ 'status' => 400 ] );
+		}
+
+		if ( count( $rows ) > Live_Copy_DB::IMPORT_MAX_ROWS ) {
+			return new \WP_Error(
+				'batch_too_large',
+				sprintf(
+					/* translators: %d: maximum rows allowed per import request. */
+					__( 'Too many rows in one request. Send at most %d per batch.', 'live-copy' ),
+					Live_Copy_DB::IMPORT_MAX_ROWS
+				),
+				[ 'status' => 400 ]
+			);
+		}
+
+		return rest_ensure_response( Live_Copy_DB::import_rows( $rows ) );
 	}
 
 	public static function admin_only() {

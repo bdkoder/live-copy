@@ -43,8 +43,10 @@ For Settings/Rest/DB details see `admin-reporting.md`.
 
 ```
 __construct()                — registers ellc_get_data + legacy ellc_copy_data (auth+nopriv)
-static enqueue_assets()      — gated by Settings::is_enabled_for_current_user()
-                               + wp_is_mobile() skip; then hooks enqueue methods
+static enqueue_assets()      — gated by Settings::is_enabled_for_current_user();
+                               then hooks enqueue methods. NO wp_is_mobile() skip —
+                               it varies cached HTML by UA (JS guards mobile instead)
+is_rate_limited()            — 60/IP per 10min transient throttle (filterable)
 enqueue_styles()             — style.css
 enqueue_scripts()            — script.js + localize ElLiveCopyData
 enqueue_editor_scripts()     — editor.js (paste interceptor)
@@ -57,15 +59,20 @@ find_element_recursive()     — match top-level element by id
 
 ```php
 public function handle_get_data() {
-    // 1. CSRF nonce — fail returns code 'invalid_nonce' + 403 (client refreshes & retries).
+    // 1. Throttle FIRST so bad-nonce floods are capped too. Throttled hits are not logged.
+    if ( $this->is_rate_limited() ) {
+        wp_send_json_error( ['code'=>'rate_limited', ...], 429 );
+    }
+    // 2. CSRF nonce — fail returns code 'invalid_nonce' + 403 (client refreshes & retries).
     if ( ! wp_verify_nonce( $_REQUEST['_wp_nonce'] ?? '', 'el-live-copy-nonce' ) ) {
         wp_send_json_error( ['code'=>'invalid_nonce', ...], 403 );
     }
-    // 2. sanitize: post_id absint, widget_id/action_type sanitize_text_field; action_type allowlist
-    // 3. bail if post_id|widget_id empty
-    // 4. get_post() exists && status in [publish, private]
-    // 5. private → require is_user_logged_in() (else 403)
-    // 6. fetch → log → wp_send_json_success(['widget'=>$result])
+    // 3. sanitize: post_id absint, widget_id/action_type sanitize_text_field; action_type allowlist
+    // 4. bail if post_id|widget_id empty
+    // 5. get_post() exists && status in [publish, private]
+    // 6. post_password_required( $post ) → 403  (protected pages are status 'publish'!)
+    // 7. private → current_user_can( 'read_post', $post_id ) (else 403) — NOT is_user_logged_in()
+    // 8. fetch → log → wp_send_json_success(['widget'=>$result])
 }
 ```
 
