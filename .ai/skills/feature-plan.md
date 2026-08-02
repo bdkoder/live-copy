@@ -2,20 +2,26 @@
 
 Gap analysis + prioritized build plan for Live Copy. Never mention competitor names in code, comments, or UI strings.
 
-## Current State (v1.1.0)
+## Current State (v1.1.2)
 
 Shipped:
-- Frontend hover **Copy** button → clipboard
+- Frontend hover **Copy** button → clipboard (Clipboard API + `execCommand` fallback, honest success reporting)
 - Frontend hover **Download** button → `.json` file (item 15, pulled forward)
 - React admin panel under Settings → Live Copy (item 1)
 - Permission controls: everyone / logged-in / editors (item 2)
-- Mobile disable, JS + `wp_is_mobile()` (item 5)
-- Hardened AJAX: nonce verify + cache-safe refresh, post-status + login validation, input allowlisting (item 6)
-- Custom history table + Reports tab: copies/downloads, top pages, top sections, daily chart
+- Mobile disable — **client-side only** (item 5); see the warning under item 5 below
+- Hardened AJAX (item 6): nonce verify + cache-safe refresh, input allowlisting, post-status validation, `post_password_required()`, `current_user_can('read_post')` for private, and a per-IP rate limit (`live_copy_rate_limit` / `live_copy_rate_window`)
+- Custom history table + Reports tab: copies/downloads, top pages, top sections, daily chart (bucketed in site time)
 - Page slug + page ID stored per action
+- CSV export **and import** — import is additive, deduped and idempotent, so analytics survive a local→live database push
+- Batched history pruning (`live_copy_prune_batch` + `live_copy_prune_history_continue` follow-up cron)
 - Per-section enable toggle wired (item 3 — Elementor Advanced-tab `ellc_enable` switcher → `ellc-enabled` class)
-- Nested-container detection + dynamic-content MutationObserver (item 7)
+- Nested-container detection + dynamic-content MutationObserver, scoped to nodes that can hold copy targets (item 7)
 - `live_copy_should_load` filter for developer page exclusions
+
+Cache-safety invariant (learned in 1.1.2): **nothing may vary the front-end HTML per
+visitor** — no `wp_is_mobile()`, no `$_COOKIE` reads in `enqueue_scripts()`. Per-visitor
+decisions belong in JS, which runs after the page cache.
 
 Still missing:
 - Page/post duplicator (item 4)
@@ -69,20 +75,37 @@ These are table-stakes features that users expect. Ship these before marketing.
 
 ---
 
-**5. Mobile Device Disable**
+**5. Mobile Device Disable** — SHIPPED (client-side only)
 - JS: detect mobile via `window.innerWidth <= 768` OR `navigator.maxTouchPoints > 0`
 - Skip `El_Live_Copy.init()` entirely on mobile
-- Add to `ElLiveCopyData`: `is_mobile` bool (set server-side via `wp_is_mobile()`) as authoritative check
 - CSS: add media query `@media (max-width: 768px) { .ellc-magic-copy-wrapper { display: none !important; } }`
+- ⚠️ **Do NOT add a server-side `wp_is_mobile()` check.** An earlier revision of this
+  plan called for an `is_mobile` bool in `ElLiveCopyData` as the "authoritative"
+  source. That was implemented and then removed in 1.1.2: it varies the HTML by
+  User-Agent, so behind a full-page cache the first visitor's device decides
+  whether *everyone* gets buttons. Mobile detection must stay on the client, which
+  runs after the cache.
 
 ---
 
-**6. Proper Nonce Security (controlled)**
-- Current: nonce generated but never verified — cross-domain use case requires this
-- Solution: add `ElLiveCopyData.site_key` (a static hashed site identifier, not a nonce) as lightweight anti-scraping measure
-- Verify `site_key` server-side without blocking legitimate cross-domain requests
-- Real nonce verification only when `same_origin` mode is enabled in settings
-- Document this decision in `copy-flow.md`
+**6. Proper Nonce Security (controlled)** — SHIPPED, superseded by 1.1.2
+
+The original plan (a `site_key` hashed site identifier, with real nonce checks only
+in an optional `same_origin` mode) was **not** built. What shipped instead:
+
+- The nonce **is** verified, with a public `/nonce` REST route so cached pages can
+  refresh a stale token and retry once. Cross-domain still works because the
+  *destination* site is not involved — the visitor copies JSON from the source site
+  and pastes it manually.
+- **The nonce is not access control** and no `site_key` variant would be either: for
+  logged-out visitors `wp_create_nonce()` returns the same value for every visitor
+  for ~12 hours, and `/nonce` hands it out publicly. Treat it as CSRF + retry
+  hygiene only.
+- Actual gating is: per-IP rate limit → post status → `post_password_required()` →
+  `current_user_can('read_post')` for private. See `copy-flow.md`.
+- Anti-scraping is the rate limiter (`live_copy_rate_limit`, default 60 per 10 min),
+  not a shared secret embedded in the page — anything shipped in the HTML is
+  readable by the scraper too.
 
 ---
 
@@ -173,6 +196,8 @@ Revenue-generating capabilities for a future Pro tier.
 
 ```
 v1.1.0  DONE: items 1, 2, 5, 6(partial), 15 + reporting/analytics ✅
+v1.1.2  DONE: item 6 completed (password/private access gate + per-IP rate limit),
+        CSV import, site-time daily chart, cache-safety fixes, batched pruning ✅
 v1.2.0  Phase 1: items 3, 7 (per-section toggle + inner-container fix)
 v1.3.0  Phase 1: item 4 (duplicator) + history pruning cron
 v1.4.0  Phase 2: items 8, 9 (history panel + preview)

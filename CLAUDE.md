@@ -28,7 +28,7 @@ Never edit compiled output directly.
 - **Front-end** (Grunt): `src/less/style.less` → `assets/css/style.css` (+ `.rtl.css`); `src/js/script.js` → `assets/js/script.js` (Terser). Tasks: `less` → `rtlcss` → `terser`.
 - **Admin** (Vite): `admin/src/*.jsx` → `admin/build/app.js` + `admin/build/style.css`.
 
-Both `assets/` and `admin/build/` are committed so the shipped plugin needs no build step.
+`assets/` is committed so the shipped plugin needs no build step. **`admin/build/` is NOT** — `.gitignore` line 7 is a bare `build` pattern that matches it (`git check-ignore -v admin/build/app.js` confirms). The zip ships it (rsync reads the working tree), so zip releases are fine, but a git-based deploy pushes PHP without the compiled admin app and the settings page renders an empty `#live-copy-admin-root`. Run `npm run build:admin` on the target, or `git add -f admin/build/`.
 
 ## Architecture
 
