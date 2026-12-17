@@ -159,8 +159,8 @@ This plugin stores a usage log in your own database (a custom table) to power th
 
 **Security**
 
-* Fixed: password-protected pages could return their section JSON without the password — the request is now blocked unless the visitor has entered it
-* Fixed: private pages were readable by any logged-in user; they now require an account with permission to read that page
+* Fixed: password-protected pages could return their section JSON without the password — the request is now blocked unless the visitor has entered it (Thanks to Priyanshu Kumar Thakur)
+* Fixed: private pages were readable by any logged-in user; they now require an account with permission to read that page (Thanks to Priyanshu Kumar Thakur)
 * Added: per-IP rate limiting on the copy/download endpoint (60 requests per 10 minutes) to stop bulk scraping and analytics flooding. Editors are never throttled; tune it with the `live_copy_rate_limit` and `live_copy_rate_window` filters
 
 **New**
